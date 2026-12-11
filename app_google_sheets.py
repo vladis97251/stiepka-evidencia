@@ -1,13 +1,22 @@
-import streamlit as st
+import csv
+import io
+import unicodedata
+import urllib.request
+from datetime import date, datetime
+
 import pandas as pd
 import plotly.graph_objects as go
-from datetime import datetime, date
-import io
+import streamlit as st
+
+VERZIA = "2.0"
 
 # ══════════════════════════════════════════════════════
 # NASTAVENIA - uprav len toto!
 # ══════════════════════════════════════════════════════
 
+ROK = 2026
+
+# „Navážanie štiepky BC a BH 2026“ – súbor je ročný, ID a GID sa menia každý rok.
 SHEET_ID = "1MB041dTwz-zfGg6u3wM1XpmrS_ynDe1J"
 
 # GID pre každý mesiac (1=január … 12=december)
@@ -37,6 +46,17 @@ POCIATOCNY_STAV = {
     'BC': 955.94,
     'BH': 222.42
 }
+
+# Dodávatelia sa čítajú podľa názvov v 1. riadku hárku (od 10/2026 Worldwood namiesto
+# „z Dreva HBP“). Tu sú len ich farby; nový dodávateľ dostane farbu z NAHRADNE_FARBY.
+FARBY_DODAVATELOV = {
+    'Bodos':       '#F77F00',
+    'Worldwood':   '#06A77D',
+    'Recyklácia':  '#2E86AB',
+    'Jankula':     '#A23B72',
+    'z Dreva HBP': '#8D99AE',
+}
+NAHRADNE_FARBY = ['#E9C46A', '#6A4C93', '#1B998B', '#C1666B', '#5C80BC']
 
 # ══════════════════════════════════════════════════════
 
@@ -103,45 +123,148 @@ st.markdown("""
 
 @st.cache_data(ttl=300)   # cache 5 minút
 def nacitaj_z_google_sheets(sheet_id: str, gid: str):
-    """Stiahne dáta priamo z Google Sheets (verejný link)"""
+    """Stiahne hárok mesiaca z Google Sheets (verejný link) ako zoznam riadkov."""
     url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
     try:
-        df = pd.read_csv(url)
-        return df, None
+        with urllib.request.urlopen(url, timeout=30) as odpoved:
+            text = odpoved.read().decode('utf-8-sig')
+        return list(csv.reader(io.StringIO(text))), None
     except Exception as e:
         return None, str(e)
 
 
-def spracuj_data(df):
-    """Rozdelí a vyčistí dáta pre BC a BH"""
-    bc_cols = ['BC', 'Bodos', 'z Dreva HBP', 'Recyklácia', 'Jankula', 'Spotreba']
-    bh_cols = ['BH', 'Bodos.1', 'z Dreva HBP.1', 'Recyklácia.1', 'Jankula.1', 'Spotreba.1']
+def bunka(riadok, i):
+    return riadok[i].strip() if i < len(riadok) else ''
 
-    bc = df[bc_cols].copy()
-    bh = df[bh_cols].copy()
-    bc.columns = bh.columns = ['Datum', 'Bodos', 'z Dreva HBP', 'Recyklácia', 'Jankula', 'Spotreba']
 
-    for d in [bc, bh]:
-        d.drop(d[d['Datum'] == 'Spolu'].index, inplace=True, errors='ignore')
-        d['Datum'] = pd.to_datetime(d['Datum'], format='%m/%d/%Y', errors='coerce')
-        d.dropna(subset=['Datum'], inplace=True)
-        for col in ['Bodos', 'z Dreva HBP', 'Recyklácia', 'Jankula', 'Spotreba']:
-            d[col] = pd.to_numeric(
-                d[col].astype(str).str.replace(',', '.').str.strip(),
-                errors='coerce'
-            ).fillna(0)
-        d['Prijem_celkom'] = d[['Bodos', 'z Dreva HBP', 'Recyklácia', 'Jankula']].sum(axis=1)
+def normalizuj(text):
+    """Malé písmená bez diakritiky, na porovnanie popisov („Poč. stav“, „Spolu“)."""
+    t = unicodedata.normalize('NFKD', str(text or '').strip().lower())
+    return ''.join(z for z in t if not unicodedata.combining(z))
 
-    return bc.reset_index(drop=True), bh.reset_index(drop=True)
+
+def cislo(text):
+    """Číslo zo slovenského zápisu (desatinná čiarka, medzery v tisícoch); inak None."""
+    t = str(text or '').replace('\xa0', '').replace(' ', '').replace(',', '.').strip()
+    if not t:
+        return None
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def datum_bunky(text):
+    t = str(text or '').strip()
+    for fmt in ('%m/%d/%Y', '%d.%m.%Y'):
+        try:
+            return datetime.strptime(t, fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def spracuj_sekciu(rows, kod, mesiac):
+    """
+    Prečíta denné dodávky a spotrebu lokality BC alebo BH z hárku mesiaca.
+
+    V 1. riadku je stĺpec s kódom lokality (dátumy), za ním dodávatelia podľa názvu
+    až po stĺpec „Spotreba“. Čítajú sa riadky od 2. po „Spolu“. Všetko pod tým
+    (rozpis spotreby po skládkach, stavy, zloženie skládok) sa ignoruje, lebo aj tam
+    sú v stĺpci lokality dátumy.
+
+    Vráti (DataFrame, zoznam dodávateľov, upozornenia).
+    """
+    if not rows:
+        raise ValueError("hárok je prázdny")
+    hlavicka = [h.strip() for h in rows[0]]
+    if kod not in hlavicka:
+        raise ValueError(f"v 1. riadku chýba stĺpec „{kod}“ (je súbor zdieľaný cez odkaz?)")
+    c0 = hlavicka.index(kod)
+    try:
+        c_spotreba = hlavicka.index('Spotreba', c0 + 1)
+    except ValueError:
+        raise ValueError(f"v 1. riadku chýba stĺpec „Spotreba“ za „{kod}“") from None
+    dodavatelia = [(i, hlavicka[i]) for i in range(c0 + 1, c_spotreba) if hlavicka[i]]
+    if not dodavatelia:
+        raise ValueError(f"medzi „{kod}“ a „Spotreba“ nie je žiadny dodávateľ")
+
+    zaznamy, upozornenia = [], []
+    for c_riadku, riadok in enumerate(rows[1:], start=2):
+        popis = bunka(riadok, c0)
+        if normalizuj(popis).startswith('spolu'):
+            break
+        d = datum_bunky(popis)
+        if d is None:
+            break
+        if d.year != ROK or d.month != mesiac:
+            upozornenia.append(f"{kod} riadok {c_riadku}: dátum {popis} nepatrí do mesiaca – vynechaný")
+            continue
+        zaznam = {'Datum': d}
+        for i, meno in dodavatelia + [(c_spotreba, 'Spotreba')]:
+            text = bunka(riadok, i)
+            hodnota = cislo(text)
+            if hodnota is None and text:
+                upozornenia.append(f"{kod} {d:%d.%m.}: {meno} „{text}“ nie je číslo – berie sa 0")
+            zaznam[meno] = hodnota or 0.0
+        zaznamy.append(zaznam)
+
+    df = pd.DataFrame(zaznamy, columns=['Datum'] + [m for _, m in dodavatelia] + ['Spotreba'])
+    return df, [m for _, m in dodavatelia], upozornenia
+
+
+def pociatocny_stav_z_harku(rows, kod):
+    """
+    Počiatočný stav mesiaca z riadku „Počiat. stav:“ / „Poč. stav“ pod tabuľkou (len na kontrolu).
+
+    Od 10/2026 je stav rozpísaný po skládkach pod hlavičkou „Spotreba“ (riadok 37) a sčítajú
+    sa stĺpce skládok s názvom. Časť BC končí pred stĺpcom BH. Predtým je stav jediné
+    číslo hneď vedľa popisu.
+    """
+    hlavicka = [h.strip() for h in rows[0]]
+    c0 = hlavicka.index(kod)
+    koniec = max(len(r) for r in rows)
+    if kod == 'BC' and 'BH' in hlavicka:
+        koniec = hlavicka.index('BH')
+
+    za_spolu = False
+    hlavicka_skladok = None
+    for riadok in rows[1:]:
+        popis = normalizuj(bunka(riadok, c0))
+        if popis.startswith('spolu'):
+            za_spolu = True
+        elif not za_spolu:
+            continue
+        elif popis == 'spotreba' and hlavicka_skladok is None:
+            hlavicka_skladok = riadok
+        elif popis.startswith('poc'):
+            if hlavicka_skladok is None:
+                return cislo(bunka(riadok, c0 + 1))
+            hodnoty = []
+            for i in range(c0 + 1, koniec):
+                nazov = bunka(hlavicka_skladok, i)
+                if normalizuj(nazov) == 'spotreba':
+                    break
+                if nazov and cislo(bunka(riadok, i)) is not None:
+                    hodnoty.append(cislo(bunka(riadok, i)))
+            return round(sum(hodnoty), 2) if hodnoty else None
+    return None
 
 
 def nacitaj_mesiace(od_mesiaca: int, do_mesiaca: int):
     """
     Načíta a spracuje dáta pre rozsah mesiacov (vrátane oboch krajných).
-    Vráti spojené DataFramy pre BC a BH.
+
+    Vráti slovník {'BC': ..., 'BH': ...}, kde každá lokalita má:
+      data         – spojený DataFrame (Datum, dodávatelia…, Spotreba, Prijem_celkom)
+      dodavatelia  – všetci dodávatelia (najprv v poradí posledného mesiaca)
+      po_mesiacoch – {mesiac: dodávatelia z hlavičky toho mesiaca}
+      poc_harok    – {mesiac: počiatočný stav podľa hárku}
+      upozornenia  – bunky, ktoré sa nedali prečítať
+    a zoznam chýb načítania.
     """
-    bc_all = []
-    bh_all = []
+    zbery = {kod: {'df': [], 'po_mesiacoch': {}, 'poc_harok': {}, 'upozornenia': []}
+             for kod in ('BC', 'BH')}
     chyby = []
 
     for mesiac in range(od_mesiaca, do_mesiaca + 1):
@@ -149,24 +272,73 @@ def nacitaj_mesiace(od_mesiaca: int, do_mesiaca: int):
         if not gid:
             continue
 
-        df_raw, chyba = nacitaj_z_google_sheets(SHEET_ID, gid)
+        rows, chyba = nacitaj_z_google_sheets(SHEET_ID, gid)
         if chyba:
             chyby.append(f"{NAZVY_MESIACOV[mesiac]}: {chyba}")
             continue
 
-        bc_m, bh_m = spracuj_data(df_raw)
-        if not bc_m.empty:
-            bc_all.append(bc_m)
-        if not bh_m.empty:
-            bh_all.append(bh_m)
+        for kod, zber in zbery.items():
+            try:
+                df_m, dodavatelia_m, upoz = spracuj_sekciu(rows, kod, mesiac)
+            except ValueError as e:
+                chyby.append(f"{NAZVY_MESIACOV[mesiac]} ({kod}): {e}")
+                continue
+            zber['upozornenia'] += [f"{NAZVY_MESIACOV[mesiac]}: {u}" for u in upoz]
+            zber['po_mesiacoch'][mesiac] = dodavatelia_m
+            zber['poc_harok'][mesiac] = pociatocny_stav_z_harku(rows, kod)
+            if not df_m.empty:
+                zber['df'].append(df_m)
 
-    bc_final = pd.concat(bc_all, ignore_index=True) if bc_all else pd.DataFrame()
-    bh_final = pd.concat(bh_all, ignore_index=True) if bh_all else pd.DataFrame()
+    vysledok = {}
+    for kod, zber in zbery.items():
+        dodavatelia = []
+        for mesiac in sorted(zber['po_mesiacoch'], reverse=True):
+            dodavatelia += [d for d in zber['po_mesiacoch'][mesiac] if d not in dodavatelia]
 
-    return bc_final, bh_final, chyby
+        if zber['df']:
+            data = pd.concat(zber['df'], ignore_index=True)
+            data = data[['Datum'] + dodavatelia + ['Spotreba']].fillna(0.0)
+            data['Prijem_celkom'] = data[dodavatelia].sum(axis=1)
+            data = data.sort_values('Datum').reset_index(drop=True)
+        else:
+            data = pd.DataFrame()
+
+        vysledok[kod] = {
+            'data': data,
+            'dodavatelia': dodavatelia,
+            'po_mesiacoch': zber['po_mesiacoch'],
+            'poc_harok': zber['poc_harok'],
+            'upozornenia': zber['upozornenia'],
+        }
+
+    return vysledok, chyby
 
 
-def vypocitaj(data, lokalita, datum):
+def farby_dodavatelov(dodavatelia):
+    farby, nahradne = {}, iter(NAHRADNE_FARBY)
+    for d in dodavatelia:
+        farby[d] = FARBY_DODAVATELOV.get(d) or next(nahradne, '#888888')
+    return farby
+
+
+def dodavatelia_na_zobrazenie(filt, lok):
+    """Dodávatelia z hlavičky posledného zobrazeného mesiaca + tí, čo v zobrazenom období niečo dodali."""
+    if filt.empty:
+        return []
+    posledny = int(filt['Datum'].dt.month.max())
+    aktualni = lok['po_mesiacoch'].get(posledny, [])
+    return [d for d in lok['dodavatelia'] if d in aktualni or filt[d].abs().sum() > 0]
+
+
+def mesiace_slovom(n):
+    if n == 1:
+        return "mesiac"
+    if 2 <= n <= 4:
+        return "mesiace"
+    return "mesiacov"
+
+
+def vypocitaj(data, lokalita, datum, dodavatelia_mesiaca):
     """
     Vypočíta stav skladu k danému dátumu.
     Rozdeľuje na:
@@ -199,10 +371,8 @@ def vypocitaj(data, lokalita, datum):
         'pociatocny_orig':  poc_orig,
         'pociatocny':       poc_mesiac,
         'prijem_celkom':    prijem_mesiac,
-        'prijem_bodos':     aktualny['Bodos'].sum() if not aktualny.empty else 0,
-        'prijem_dreva':     aktualny['z Dreva HBP'].sum() if not aktualny.empty else 0,
-        'prijem_recyklacia':aktualny['Recyklácia'].sum() if not aktualny.empty else 0,
-        'prijem_jankula':   aktualny['Jankula'].sum() if not aktualny.empty else 0,
+        'prijem_dodavatelia': {d: (aktualny[d].sum() if not aktualny.empty else 0)
+                               for d in dodavatelia_mesiaca},
         'spotreba_celkom':  spotreba_mesiac,
         'zostatok':         zostatok,
         'mesiac':           mesiac,
@@ -244,7 +414,26 @@ def vypocitaj_mesacne_sumare(data, lokalita, do_datumu):
     return sumare
 
 
-def dashboard(stav, lokalita, datum, mesacne_sumare):
+def kontrola_pociatocnych_stavov(data, lokalita, poc_harok):
+    """
+    Porovná vypočítaný počiatočný stav každého mesiaca (1.1. + príjem − spotreba)
+    s riadkom „Poč. stav“ v hárku. Vráti {mesiac: (výpočet, hárok)}.
+    """
+    vysledok = {}
+    stav = POCIATOCNY_STAV[lokalita]
+    for m in range(1, 13):
+        if poc_harok.get(m) is not None:
+            vysledok[m] = (round(stav, 2), poc_harok[m])
+        m_data = data[data['Datum'].dt.month == m]
+        stav += m_data['Prijem_celkom'].sum() - m_data['Spotreba'].sum()
+    return vysledok
+
+
+def sedi(vypocet, harok):
+    return abs(vypocet - harok) < 0.015
+
+
+def dashboard(stav, lokalita, datum, mesacne_sumare, kontrola):
     nazov = "Baňa Cigeľ" if lokalita == 'BC' else "Baňa Handlová"
     zostatok = stav['zostatok']
     mesiac_nazov = NAZVY_MESIACOV[stav['mesiac']]
@@ -255,7 +444,7 @@ def dashboard(stav, lokalita, datum, mesacne_sumare):
         if zostatok > 300:
             stav_ikona, stav_text = "🟢", "Zásoby v poriadku"
         elif zostatok > 100:
-            stav_ikona, stav_text = "🟡", "Zásoby nízke – sleduj"
+            stav_ikona, stav_text = "🟡", "Zásoby nízke – sledujte"
         else:
             stav_ikona, stav_text = "🔴", "⚠️ KRITICKY NÍZKE ZÁSOBY"
     else:
@@ -263,7 +452,7 @@ def dashboard(stav, lokalita, datum, mesacne_sumare):
         if zostatok > 100:
             stav_ikona, stav_text = "🟢", "Zásoby v poriadku"
         elif zostatok >= 50:
-            stav_ikona, stav_text = "🟡", "Zásoby nízke – sleduj"
+            stav_ikona, stav_text = "🟡", "Zásoby nízke – sledujte"
         else:
             stav_ikona, stav_text = "🔴", "⚠️ KRITICKY NÍZKE ZÁSOBY"
 
@@ -277,7 +466,7 @@ def dashboard(stav, lokalita, datum, mesacne_sumare):
     <div class="metric-big">
         <p>🎯 AKTUÁLNY ZOSTATOK NA SKLADE</p>
         <h1>{zostatok:,.2f} t</h1>
-        <p>{pct:.1f} % z počiatočného stavu (1.1.2026)</p>
+        <p>{pct:.1f} % z počiatočného stavu (1.1.{ROK})</p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -285,7 +474,7 @@ def dashboard(stav, lokalita, datum, mesacne_sumare):
 
     # Popis odkiaľ sa berie počiatočný stav
     if stav['mesiac'] == 1:
-        poc_label = "📦 Počiatočný stav (1.1.2026)"
+        poc_label = f"📦 Počiatočný stav (1.1.{ROK})"
     else:
         predch_mesiac = NAZVY_MESIACOV[stav['mesiac'] - 1]
         poc_label = f"📦 Poč. stav ({mesiac_nazov}) = koniec {predch_mesiac}"
@@ -295,6 +484,12 @@ def dashboard(stav, lokalita, datum, mesacne_sumare):
     with c1:
         st.metric(poc_label,
                   f"{stav['pociatocny']:,.2f} t")
+        if stav['mesiac'] in kontrola:
+            vypocet, harok = kontrola[stav['mesiac']]
+            if sedi(vypocet, harok):
+                st.caption("✓ Súhlasí s riadkom „Poč. stav“ v hárku.")
+            else:
+                st.caption(f"⚠️ Hárok uvádza {harok:,.2f} t.")
     with c2:
         st.metric(f"➕ Príjem ({mesiac_nazov})",
                   f"{stav['prijem_celkom']:,.2f} t",
@@ -314,26 +509,14 @@ def dashboard(stav, lokalita, datum, mesacne_sumare):
 
     st.divider()
 
-    # Dodávatelia — aktuálny mesiac
+    # Dodávatelia — aktuálny mesiac, podľa hlavičky hárku
     st.markdown(f"### 📥 Príjem podľa dodávateľov ({mesiac_nazov})")
-    d1, d2, d3, d4 = st.columns(4)
+    prijem_dodavatelia = stav['prijem_dodavatelia']
     celk = stav['prijem_celkom'] or 1
-    with d1:
-        pct_b = stav['prijem_bodos']/celk*100
-        st.metric("Bodos", f"{stav['prijem_bodos']:,.2f} t",
-                  delta=f"{pct_b:.1f} %")
-    with d2:
-        pct_d = stav['prijem_dreva']/celk*100
-        st.metric("z Dreva HBP", f"{stav['prijem_dreva']:,.2f} t",
-                  delta=f"{pct_d:.1f} %")
-    with d3:
-        pct_r = stav['prijem_recyklacia']/celk*100
-        st.metric("Recyklácia", f"{stav['prijem_recyklacia']:,.2f} t",
-                  delta=f"{pct_r:.1f} %")
-    with d4:
-        pct_j = stav['prijem_jankula']/celk*100
-        st.metric("Jankula", f"{stav['prijem_jankula']:,.2f} t",
-                  delta=f"{pct_j:.1f} %")
+    if prijem_dodavatelia:
+        for stlpec, (meno, tony) in zip(st.columns(len(prijem_dodavatelia)), prijem_dodavatelia.items()):
+            with stlpec:
+                st.metric(meno, f"{tony:,.2f} t", delta=f"{tony / celk * 100:.1f} %")
 
     # Mesačný prehľad
     if mesacne_sumare and len(mesacne_sumare) > 1:
@@ -369,15 +552,13 @@ def dashboard(stav, lokalita, datum, mesacne_sumare):
                 st.markdown(f"**{s['zostatok']:,.2f}**")
 
 
-def grafy(data, lokalita, datum):
+def grafy(data, lokalita, datum, lok):
     filt = data[data['Datum'] <= pd.Timestamp(datum)].copy()
     poc = POCIATOCNY_STAV[lokalita]
     filt = filt.sort_values('Datum').reset_index(drop=True)
     filt['Kum_prijem']   = filt['Prijem_celkom'].cumsum()
     filt['Kum_spotreba'] = filt['Spotreba'].cumsum()
     filt['Zostatok']     = poc + filt['Kum_prijem'] - filt['Kum_spotreba']
-
-    farby = {'Bodos':'#F77F00','z Dreva HBP':'#06A77D','Recyklácia':'#2E86AB','Jankula':'#A23B72'}
 
     # Graf 1 – Vývoj zostatku
     fig1 = go.Figure()
@@ -400,7 +581,7 @@ def grafy(data, lokalita, datum):
         xaxis=dict(showgrid=True, gridcolor='#f0f0f0'),
         yaxis=dict(showgrid=True, gridcolor='#f0f0f0')
     )
-    st.plotly_chart(fig1, use_container_width=True)
+    st.plotly_chart(fig1, width="stretch")
 
     # Grafy 2 a 3 vedľa seba
     col1, col2 = st.columns(2)
@@ -420,25 +601,29 @@ def grafy(data, lokalita, datum):
             xaxis=dict(showgrid=True, gridcolor='#f0f0f0'),
             yaxis=dict(showgrid=True, gridcolor='#f0f0f0', title='Tony [t]')
         )
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig2, width="stretch")
 
     with col2:
-        # Graf 3 – Koláč dodávateľov
-        labely  = list(farby.keys())
-        hodnoty = [filt[l].sum() for l in labely]
-        fig3 = go.Figure(data=[go.Pie(
-            labels=labely, values=hodnoty, hole=0.45,
-            marker=dict(colors=list(farby.values())),
-            textinfo='label+percent',
-            hovertemplate='%{label}: %{value:.2f} t<extra></extra>'
-        )])
-        fig3.update_layout(
-            title='🥧 Podiel dodávateľov',
-            height=360, paper_bgcolor='white',
-            showlegend=True,
-            legend=dict(orientation='h', y=-0.15)
-        )
-        st.plotly_chart(fig3, use_container_width=True)
+        # Graf 3 – Koláč dodávateľov (len tí, čo v období niečo dodali)
+        farby = farby_dodavatelov(lok['dodavatelia'])
+        labely  = [d for d in lok['dodavatelia'] if filt[d].sum() > 0]
+        hodnoty = [filt[d].sum() for d in labely]
+        if labely:
+            fig3 = go.Figure(data=[go.Pie(
+                labels=labely, values=hodnoty, hole=0.45,
+                marker=dict(colors=[farby[d] for d in labely]),
+                textinfo='label+percent',
+                hovertemplate='%{label}: %{value:.2f} t<extra></extra>'
+            )])
+            fig3.update_layout(
+                title='🥧 Podiel dodávateľov',
+                height=360, paper_bgcolor='white',
+                showlegend=True,
+                legend=dict(orientation='h', y=-0.15)
+            )
+            st.plotly_chart(fig3, width="stretch")
+        else:
+            st.info("V zobrazenom období nebola žiadna dodávka.")
 
     # Graf 4 – Mesačný prehľad (ak viac mesiacov)
     if filt['Datum'].dt.month.nunique() > 1:
@@ -467,18 +652,19 @@ def grafy(data, lokalita, datum):
             xaxis=dict(showgrid=False, title=''),
             yaxis=dict(showgrid=True, gridcolor='#f0f0f0', title='Tony [t]')
         )
-        st.plotly_chart(fig4, use_container_width=True)
+        st.plotly_chart(fig4, width="stretch")
 
 
-def tabulka(data, datum):
+def tabulka(data, datum, lok):
     filt = data[data['Datum'] <= pd.Timestamp(datum)].copy()
     filt = filt.sort_values('Datum').reset_index(drop=True)
+    dodavatelia = dodavatelia_na_zobrazenie(filt, lok)
     filt['Datum'] = filt['Datum'].dt.strftime('%d.%m.%Y')
     filt = filt.rename(columns={'Prijem_celkom': 'Príjem spolu'})
-    cols = ['Datum','Bodos','z Dreva HBP','Recyklácia','Jankula','Príjem spolu','Spotreba']
+    cols = ['Datum'] + dodavatelia + ['Príjem spolu', 'Spotreba']
     for c in cols[1:]:
         filt[c] = filt[c].apply(lambda x: f"{x:,.2f}" if x != 0 else "—")
-    st.dataframe(filt[cols], use_container_width=True, hide_index=True, height=500)
+    st.dataframe(filt[cols], width="stretch", hide_index=True, height=500)
 
 
 # ══════════════════════════════════════════════════════
@@ -487,7 +673,7 @@ def tabulka(data, datum):
 
 # Hlavička
 st.title("🌲 Evidencia skladu štiepky")
-st.caption("Handlovská energetika · BC (Baňa Cigeľ) · BH (Baňa Handlová)")
+st.caption(f"Handlovská energetika · BC (Baňa Cigeľ) · BH (Baňa Handlová) · verzia {VERZIA}")
 
 # Sidebar
 with st.sidebar:
@@ -502,12 +688,12 @@ with st.sidebar:
     st.divider()
 
     # Refresh tlačidlo
-    if st.button("🔄 Obnoviť dáta z Google Sheets", use_container_width=True):
+    if st.button("🔄 Obnoviť dáta z Google Sheets", width="stretch"):
         st.cache_data.clear()
         st.rerun()
 
     st.divider()
-    st.markdown("**📊 Počiatočné stavy (1.1.2026)**")
+    st.markdown(f"**📊 Počiatočné stavy (1.1.{ROK})**")
     st.markdown(f"- **BC:** {POCIATOCNY_STAV['BC']:,.2f} t")
     st.markdown(f"- **BH:** {POCIATOCNY_STAV['BH']:,.2f} t")
     st.divider()
@@ -520,64 +706,69 @@ col_d, col_info = st.columns([1, 2])
 with col_d:
     # Dnešný dátum orezaný na platný rozsah
     dnes = date.today()
-    default_datum = max(date(2026, 1, 1), min(dnes, date(2026, 12, 31)))
+    default_datum = max(date(ROK, 1, 1), min(dnes, date(ROK, 12, 31)))
 
     vybrany_datum = st.date_input(
         "📅 Zobraziť stav ku dňu:",
         value=default_datum,
-        min_value=date(2026, 1, 1),
-        max_value=date(2026, 12, 31),
+        min_value=date(ROK, 1, 1),
+        max_value=date(ROK, 12, 31),
         format="DD.MM.YYYY"
     )
 
 # Zistíme, koľko mesiacov treba načítať
 mesiac_vybrany = vybrany_datum.month
 mesiace_na_nacitanie = list(range(1, mesiac_vybrany + 1))
+pocet_mesiacov = len(mesiace_na_nacitanie)
 
 with col_info:
     mesiace_text = ", ".join([NAZVY_MESIACOV[m] for m in mesiace_na_nacitanie])
     st.markdown(f"""
     <div class="info-box">
         📡 Načítavam dáta za: <b>{mesiace_text}</b><br>
-        (od 1.1.2026 do {vybrany_datum.strftime('%d.%m.%Y')} = <b>{len(mesiace_na_nacitanie)}</b> mesiac{'ov' if len(mesiace_na_nacitanie) > 1 else ''})
+        (od 1.1.{ROK} do {vybrany_datum.strftime('%d.%m.%Y')} = <b>{pocet_mesiacov}</b> {mesiace_slovom(pocet_mesiacov)})
     </div>
     """, unsafe_allow_html=True)
 
 st.divider()
 
 # Načítanie dát z Google Sheets — všetky potrebné mesiace
-with st.spinner(f"📡 Načítavam dáta z Google Sheets ({len(mesiace_na_nacitanie)} mesiac{'ov' if len(mesiace_na_nacitanie) > 1 else ''})..."):
-    bc_data, bh_data, chyby = nacitaj_mesiace(1, mesiac_vybrany)
+with st.spinner(f"📡 Načítavam dáta z Google Sheets ({pocet_mesiacov} {mesiace_slovom(pocet_mesiacov)})..."):
+    lokality, chyby = nacitaj_mesiace(1, mesiac_vybrany)
 
 if chyby:
     for ch in chyby:
         st.warning(f"⚠️ Problém s načítaním: {ch}")
 
-if bc_data.empty and bh_data.empty:
+if lokality['BC']['data'].empty and lokality['BH']['data'].empty:
     st.error("""
     ❌ **Nepodarilo sa načítať žiadne dáta z Google Sheets.**
 
     **Riešenie:**
-    1. Otvor Google Sheets
-    2. Klikni **Zdieľať** (vpravo hore)
-    3. Zmeň na **"Ktokoľvek s odkazom"** → Zobrazovateľ
-    4. Klikni **Obnoviť dáta** v ľavom paneli
+    1. Otvorte súbor v Google Sheets
+    2. Kliknite **Zdieľať** (vpravo hore)
+    3. Zmeňte prístup na **„Ktokoľvek s odkazom“** → Zobrazovateľ
+    4. Kliknite **Obnoviť dáta** v ľavom paneli
     """)
     st.stop()
 
 # Vyber dáta podľa lokality
-data = bc_data if lokalita == 'BC' else bh_data
+lok = lokality[lokalita]
+data = lok['data']
 
 if data.empty:
     st.warning("⚠️ Žiadne dáta pre vybranú lokalitu.")
     st.stop()
 
-# Zoradíme podľa dátumu
-data = data.sort_values('Datum').reset_index(drop=True)
+if lok['upozornenia']:
+    st.warning("⚠️ **Hodnoty v hárku, ktoré sa nedali prečítať:**\n\n"
+               + "\n".join(f"- {u}" for u in lok['upozornenia']))
 
 # Obmedzenie na skutočne dostupné dáta
 min_d = data['Datum'].min().date()
 max_d = data['Datum'].max().date()
+pohyby = data[(data['Prijem_celkom'] != 0) | (data['Spotreba'] != 0)]
+posledny_pohyb = pohyby['Datum'].max().date() if not pohyby.empty else None
 
 # Ak vybraný dátum presahuje dostupné dáta
 if vybrany_datum > max_d:
@@ -589,27 +780,42 @@ if vybrany_datum < min_d:
     st.stop()
 
 # Info o načítaných dátach
+posledny_text = (f" · Posledný deň s pohybom: <b>{posledny_pohyb.strftime('%d.%m.%Y')}</b>"
+                 if posledny_pohyb else "")
 st.markdown(f"""
 <div class="info-box">
-    ✅ Dáta úspešne načítané · 
-    Rozsah: <b>{min_d.strftime('%d.%m.%Y')}</b> – <b>{max_d.strftime('%d.%m.%Y')}</b> · 
+    ✅ Dáta úspešne načítané ·
+    Rozsah: <b>{min_d.strftime('%d.%m.%Y')}</b> – <b>{max_d.strftime('%d.%m.%Y')}</b> ·
     Záznamy: <b>{len(data)} dní</b> ·
-    Mesiacov: <b>{data['Datum'].dt.month.nunique()}</b>
+    Mesiacov: <b>{data['Datum'].dt.month.nunique()}</b>{posledny_text}
 </div>
 """, unsafe_allow_html=True)
+
+# Kontrola: vypočítaný počiatočný stav mesiacov oproti riadku „Poč. stav“ v hárku
+kontrola = kontrola_pociatocnych_stavov(data, lokalita, lok['poc_harok'])
+nesedi = [(m, v, h) for m, (v, h) in kontrola.items() if not sedi(v, h)]
+if nesedi:
+    st.warning(
+        "⚠️ **Počiatočný stav nesúhlasí s hárkom:**\n\n"
+        + "\n".join(f"- {NAZVY_MESIACOV[m]}: výpočet {v:,.2f} t, hárok {h:,.2f} t "
+                    f"(rozdiel {v - h:+,.2f} t)" for m, v, h in nesedi)
+        + f"\n\nVýpočet ide od stavu k 1.1.{ROK} cez všetky dodávky a spotrebu. "
+          "Skontrolujte hárok alebo POCIATOCNY_STAV v aplikácii."
+    )
 
 st.divider()
 
 # Výpočet a zobrazenie
-stav = vypocitaj(data, lokalita, vybrany_datum)
+dodavatelia_mesiaca = lok['po_mesiacoch'].get(vybrany_datum.month, lok['dodavatelia'])
+stav = vypocitaj(data, lokalita, vybrany_datum, dodavatelia_mesiaca)
 mesacne_sumare = vypocitaj_mesacne_sumare(data, lokalita, vybrany_datum)
 
 if stav:
     tab1, tab2, tab3 = st.tabs(["📊 Dashboard", "📈 Grafy", "📋 Detail"])
     with tab1:
-        dashboard(stav, lokalita, vybrany_datum, mesacne_sumare)
+        dashboard(stav, lokalita, vybrany_datum, mesacne_sumare, kontrola)
     with tab2:
-        grafy(data, lokalita, vybrany_datum)
+        grafy(data, lokalita, vybrany_datum, lok)
     with tab3:
         st.markdown("### 📋 Detailný prehľad pohybov")
         # Filter pre detail
@@ -620,8 +826,8 @@ if stav:
         if detail_mesiac != "Všetky":
             mesiac_num = [k for k, v in NAZVY_MESIACOV.items() if v == detail_mesiac][0]
             filtered_data = data[data['Datum'].dt.month == mesiac_num]
-            tabulka(filtered_data, vybrany_datum)
+            tabulka(filtered_data, vybrany_datum, lok)
         else:
-            tabulka(data, vybrany_datum)
+            tabulka(data, vybrany_datum, lok)
 else:
     st.warning("⚠️ Pre vybraný dátum nie sú dáta.")
